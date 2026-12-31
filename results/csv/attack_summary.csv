@@ -1,0 +1,7 @@
+attack,challenges_received,connections_opened,count,delivered_tampered_rate,desynchronized_rate,detected_rate,device_id_leaked_rate,frames_observed,locked_out_rate,mean_latency_ms,payload_confidential_rate,pending_peak,success_rate
+bitflip/cbc,,,1,1,,0,,,,,,,1
+bitflip/gcm,,,1,0,,1,,,,,,,0
+drop-last,,,20,,1,,,,1,,,,1
+m1-flood,100,100,1,,,,,,,0.629827,,100,1
+passive,,,1,,,,1,6,,,1,,
+replay,,,1,,,1,,,,,,,0
