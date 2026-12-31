@@ -1,4 +1,4 @@
-"""Tests for the passive (forward-and-log) proxy.
+"""Tests for the attack proxy: passive forwarding plus the replay, bitflip and drop-last modes.
 
 TODO(BLOCK-A): run these against the core/ client and server once they are implemented.
 """
@@ -11,7 +11,12 @@ import pytest
 
 from secure_vault.common.protocol import encode_message, recv_exact
 from secure_vault.security.proxy import AttackProxy
-from secure_vault.security.reference_peer import ReferenceClient, ReferenceServer, ReferenceVault
+from secure_vault.security.reference_peer import (
+    AuthenticationError,
+    ReferenceClient,
+    ReferenceServer,
+    ReferenceVault,
+)
 
 SESSION_FLOW = [
     ("client->server", "M1"),
@@ -133,7 +138,67 @@ def test_stop_cuts_open_connections():
                 assert upstream.recv(1) == b""
 
 
-@pytest.mark.parametrize("mode", ["replay", "bitflip", "drop-last"])
-def test_active_modes_are_not_implemented_yet(mode):
-    with pytest.raises(NotImplementedError):
-        AttackProxy(listen_port=0, mode=mode).start()
+def test_unknown_mode_is_rejected():
+    with pytest.raises(ValueError):
+        AttackProxy(listen_port=0, mode="sabotage").start()
+
+
+# --- Active attack modes ---------------------------------------------------------------
+
+
+def test_replay_of_a_whole_session_is_rejected():
+    # The server issues a fresh challenge each session, so stale M3 must not authenticate.
+    with ReferenceServer(port=0, cipher_mode="cbc") as server:
+        with AttackProxy(listen_port=0, target_port=server.port, mode="replay") as proxy:
+            make_client(server, proxy).run_session(b"temp=1")
+            assert len(server.received) == 1
+
+            result = proxy.replay_session(1)
+            assert not result.accepted
+            assert "M4" not in result.server_message_types
+        # The replayed DATA was never delivered, and the stale M3 was logged as an error.
+        assert len(server.received) == 1
+        assert len(server.errors) >= 1
+
+
+def test_bitflip_on_data_is_rejected_by_gcm():
+    with ReferenceServer(port=0, cipher_mode="gcm") as server:
+        with AttackProxy(
+            listen_port=0, target_port=server.port, mode="bitflip", bitflip_field="iv"
+        ) as proxy:
+            make_client(server, proxy).run_session(b"temperature=21.5")
+        assert server.received == []                       # tampered payload refused
+        assert any("GCM" in e or "auth" in e.lower() for e in server.errors)
+        assert sum(r.tampered for r in proxy.records) == 1
+
+
+def test_bitflip_on_data_is_silently_accepted_by_cbc():
+    secret = b"temperature=21.5"                            # exactly one AES block
+    with ReferenceServer(port=0, cipher_mode="cbc") as server:
+        with AttackProxy(
+            listen_port=0, target_port=server.port, mode="bitflip", bitflip_field="iv"
+        ) as proxy:
+            make_client(server, proxy).run_session(secret)
+        # CBC has no integrity check: the server accepts altered data without error.
+        assert server.errors == []
+        assert len(server.received) == 1
+        delivered = server.received[0][1]
+        assert delivered != secret
+        assert len(delivered) == len(secret)
+        assert sum(r.tampered for r in proxy.records) == 1
+
+
+def test_drop_last_desynchronizes_the_vault():
+    with ReferenceServer(port=0, cipher_mode="cbc") as server:
+        with AttackProxy(listen_port=0, target_port=server.port, mode="drop-last") as proxy:
+            client = make_client(server, proxy)
+            client.run_session(b"temp=1")
+            # The DATA arrived, but CLOSE was dropped: device rotated, server did not.
+            assert server.received == [("dev-01", b"temp=1")]
+            assert client.vault.keys != server.devices["dev-01"].keys
+            assert any(r.dropped and r.msg_type == "CLOSE" for r in proxy.records)
+
+            # The desync is permanent: the next session can no longer authenticate.
+            with pytest.raises((AuthenticationError, OSError)):
+                client.run_session(b"temp=2")
+        assert server.received == [("dev-01", b"temp=1")]
